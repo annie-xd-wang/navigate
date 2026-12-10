@@ -30,14 +30,18 @@
 # POSSIBILITY OF SUCH DAMAGE.
 #
 
+from __future__ import annotations
+
 # Standard Library Imports
 import logging
 import math
 from dataclasses import replace
 from typing import Any, Optional
 
-# Third Party Imports
+from navigate.config.configuration_schema import SettingSpec
+from navigate.model.devices.APIs.hamamatsu.HamamatsuAPI import DCAM
 
+# Third Party Imports
 # Local Imports
 from navigate.model.devices.camera.base import CameraBase
 from navigate.model.devices.camera.format import (
@@ -45,9 +49,15 @@ from navigate.model.devices.camera.format import (
     CameraImageFormat,
     CameraSettingCapability,
 )
-from navigate.config.configuration_schema import SettingSpec
+from navigate.model.devices.camera.frame_receipts import FrameReceiptCapabilities
+from navigate.model.devices.camera.hamamatsu_outputs import HamamatsuOutputTriggers
+from navigate.model.devices.camera.quest_slab import (
+    QuestReadbacks,
+    QuestSlabReadiness,
+    evaluate_quest_slab,
+)
 from navigate.model.devices.device_types import SequenceDevice
-from navigate.model.devices.APIs.hamamatsu.HamamatsuAPI import DCAM
+from navigate.model.frame_pipeline import FrameBatch, FrameReceipt, FrameStream
 from navigate.tools.decorators import log_initialization
 
 # Logger Setup
@@ -122,6 +132,9 @@ class HamamatsuBase(CameraBase, SequenceDevice):
             "exposure_time"
         )
 
+        from navigate.config.camera_settings import seed_camera_defaults
+
+        seed_camera_defaults(configuration)
         #: object: Camera controller
         if "scan_speed" not in configuration["experiment"]["CameraParameters"][
             microscope_name
@@ -150,12 +163,18 @@ class HamamatsuBase(CameraBase, SequenceDevice):
             "Internal",
             "Software",
         ]
-        self.camera_parameters["cooling"] = True
-
-        cooling_state = self.camera_controller.get_property_value("cooling")
-        self.configuration["experiment"]["CameraParameters"][self.microscope_name][
-            "cooling"
-        ] = ("On" if cooling_state == 2 else "Off")
+        cooling_state = self._discrete_value(
+            self.camera_controller.get_property_value("cooling")
+        )
+        self.camera_parameters["cooling"] = bool(
+            cooling_state in (1, 2)
+            and self.camera_controller.is_property_writable("cooling")
+        )
+        parameters = self.configuration["experiment"]["CameraParameters"][
+            self.microscope_name
+        ]
+        if "cooling" not in parameters and cooling_state in (1, 2):
+            parameters["cooling"] = "On" if cooling_state == 2 else "Off"
 
         self._image_format = CameraImageFormat()
         self._bit_depth_error = None
@@ -165,6 +184,29 @@ class HamamatsuBase(CameraBase, SequenceDevice):
             # Keep the settings popup available to explain an unsupported layout.
             # Acquisition remains blocked until the device is reconfigured/reopened.
             self._bit_depth_error = str(exc)
+
+    def _output_triggers(self) -> HamamatsuOutputTriggers:
+        """Build a property-only timing-output adapter for the current sensor mode."""
+        return HamamatsuOutputTriggers(
+            self.camera_controller,
+            lightsheet=self.camera_controller.get_property_value("sensor_mode") == 12,
+        )
+
+    def get_output_trigger_capabilities(self) -> dict:
+        """Discover Hamamatsu output fields without changing their state."""
+        result = self._output_triggers().capabilities()
+        result["reason"] = self._setting_error() or (
+            "Stop acquisition to change timing outputs." if self.is_acquiring else ""
+        )
+        return result
+
+    def set_output_triggers(self, settings: dict) -> dict:
+        """Apply an idle connector transaction and return confirmed selections."""
+        if self.is_acquiring or self._setting_error():
+            raise RuntimeError(
+                self._setting_error() or "Stop acquisition to change timing outputs."
+            )
+        return self._output_triggers().apply(settings)
 
     def get_bit_depth(self) -> Optional[int]:
         """Read the SDK's meaningful output depth, leaving missing values unknown."""
@@ -449,6 +491,7 @@ class HamamatsuBase(CameraBase, SequenceDevice):
             "properties": {**sensor, **previous, **mode, **corrections, **timing},
             "timing_properties": self._refresh_named_timing(),
         }
+        snapshot["outputs"] = self._output_triggers().snapshot()
         if setting == "sensor_mode":
             snapshot["geometry"] = self._refresh_sensor_geometry(strict=True)
         return snapshot
@@ -476,6 +519,7 @@ class HamamatsuBase(CameraBase, SequenceDevice):
                 previous["properties"], previous.get("geometry")
             )
             self._refresh_named_timing(previous["timing_properties"])
+            self._output_triggers().restore(previous.get("outputs", {}))
         except Exception:
             self.camera_controller._advanced_settings_error = (
                 "Camera settings restoration failed; reconnect before acquiring."
@@ -567,6 +611,7 @@ class HamamatsuBase(CameraBase, SequenceDevice):
                 and sdk.get_property_value("image_pixel_type") == 1
             ):
                 previous = self._snapshot_depth_settings()
+                output_snapshot = self._output_triggers().snapshot()
                 try:
                     if (
                         not sdk.set_property_value("image_pixel_type", 2)
@@ -578,6 +623,7 @@ class HamamatsuBase(CameraBase, SequenceDevice):
                     wide_current = self.get_bit_depth()
                 finally:
                     self._restore_depth_settings(previous)
+                    self._output_triggers().restore(output_snapshot)
             if not depth_writable and pixel_switch:
                 values = () if wide_current is None else (wide_current,)
             discovered = {
@@ -716,6 +762,7 @@ class HamamatsuBase(CameraBase, SequenceDevice):
             raise RuntimeError(capability.reason)
         sdk = self.camera_controller
         previous = self._snapshot_depth_settings()
+        output_snapshot = self._output_triggers().snapshot()
         if previous["bits_per_channel"] != capability.current_value:
             raise RuntimeError(
                 "Cannot confirm the camera format snapshot before changing depth."
@@ -742,8 +789,10 @@ class HamamatsuBase(CameraBase, SequenceDevice):
                 raise RuntimeError("Camera did not confirm the requested bit depth.")
             self._refresh_image_format()
             self._refresh_depth_timing()
+            self._output_triggers().restore(output_snapshot)
         except Exception as exc:
             self._restore_depth_settings(previous)
+            self._output_triggers().restore(output_snapshot)
             raise RuntimeError(
                 f"Camera bit-depth change failed and was restored: {exc}"
             ) from exc
@@ -1174,7 +1223,10 @@ class HamamatsuBase(CameraBase, SequenceDevice):
 
         Stops the acquisition and sets is_acquiring flag to False.
         """
-        self.camera_controller.stop_acquisition()
+        stopped = self.camera_controller.stop_acquisition()
+        receipt_state = self.camera_controller.__dict__.get("_frame_receipts")
+        if receipt_state is not None and receipt_state.enabled and not stopped:
+            raise RuntimeError("Hamamatsu receipt capture cleanup failed.")
         self.is_acquiring = False
 
     def get_new_frame(self) -> list[int]:
@@ -1187,6 +1239,32 @@ class HamamatsuBase(CameraBase, SequenceDevice):
         """
         return self.camera_controller.get_frames()
 
+    def get_frame_receipt_capabilities(self) -> FrameReceiptCapabilities:
+        """Report shared DCAM receipt support and its ownership limitations."""
+        return self.camera_controller.get_frame_receipt_capabilities()
+
+    def arm_frame_receipts(self, stream: FrameStream) -> None:
+        """Bind the shared camera controller before image-series initialization."""
+        self.camera_controller.arm_frame_receipts(stream)
+
+    def disarm_frame_receipts(self) -> None:
+        """Restore legacy frame polling after the shared capture stops."""
+        self.camera_controller.disarm_frame_receipts()
+
+    def get_frame_receipts(
+        self, timeout_ms: int = 0, *, max_frames: int | None = None
+    ) -> FrameBatch:
+        """Return checked transfer identities rather than reusable slot numbers."""
+        if max_frames is None:
+            return self.camera_controller.get_frame_receipts(timeout_ms)
+        return self.camera_controller.get_frame_receipts(
+            timeout_ms, max_frames=max_frames
+        )
+
+    def copy_frame(self, receipt: FrameReceipt, target: Any) -> None:
+        """Delegate only to a qualified stable-copy implementation."""
+        self.camera_controller.copy_frame(receipt, target)
+
     def generate_new_frame(self) -> None:
         if not self.is_acquiring:
             return
@@ -1194,14 +1272,18 @@ class HamamatsuBase(CameraBase, SequenceDevice):
             self.camera_controller.fire_software_trigger()
 
     def set_cooling(self, cooling: str) -> None:
-        """Set camera cooling mode and temperature.
+        """Set adjustable cooling, leaving fixed camera cooling at its own setting.
 
         Parameters
         ----------
         cooling : str
             'On' or 'Off'
         """
-        if self.camera_parameters["cooling"] is False or cooling == "Off":
+        if not self.camera_parameters.get("cooling", False) or not (
+            self.camera_controller.is_property_writable("cooling")
+        ):
+            return
+        if cooling == "Off":
             self.camera_controller.set_property_value("cooling", 1)
             logger.info("Camera cooling turned Off.")
         # 1: "Off", 2: "On"
@@ -1230,6 +1312,31 @@ class HamamatsuOrcaQuest2Camera(HamamatsuBase):
     """
 
     requires_exposure_confirmation = True
+
+    def read_slab_readbacks(self) -> QuestReadbacks:
+        """Inspect the existing shared camera without changing its settings."""
+        return self.camera_controller.read_slab_readbacks()
+
+    def enable_slab_frame_copy(self) -> None:
+        """Opt into SDK-owned receipt buffers while idle; no device writes."""
+        self.camera_controller.enable_slab_frame_copy()
+
+    def get_slab_readiness(
+        self,
+        *,
+        frame_period_ns: int,
+        exposure_time_ns: int | None = None,
+        safety_margin_ns: int = 0,
+        expected_settings_digest: str | None = None,
+    ) -> QuestSlabReadiness:
+        """Validate exact installed settings, keeping physical acceptance pending."""
+        return evaluate_quest_slab(
+            self.read_slab_readbacks(),
+            frame_period_ns=frame_period_ns,
+            exposure_time_ns=exposure_time_ns,
+            safety_margin_ns=safety_margin_ns,
+            expected_settings_digest=expected_settings_digest,
+        )
 
     configuration_schema = {
         **HamamatsuBase.configuration_schema,
@@ -1273,9 +1380,6 @@ class HamamatsuOrcaQuest2Camera(HamamatsuBase):
         self.minimum_frame_interval = 0.0
         self.x_pixels = int(self.camera_parameters["x_pixels"])
         self.y_pixels = int(self.camera_parameters["y_pixels"])
-        self.camera_parameters["cooling"] = (
-            self.camera_controller.get_property_value("cooling") is not False
-        )
 
     def __str__(self) -> str:
         """Return the camera model name."""

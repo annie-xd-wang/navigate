@@ -31,6 +31,7 @@
 
 # Standard Imports
 import threading
+import math
 import time
 import logging
 
@@ -45,6 +46,8 @@ from serial import STOPBITS_ONE
 from serial.tools import list_ports
 
 # Local Imports
+from navigate.model.devices.APIs.asi.asi_scan import ASIScanMixin
+from navigate.model.devices.APIs.asi.scan_protocol import ScanError, number_assignment
 
 # Logging setup
 p = __name__.split(".")[1]
@@ -104,8 +107,10 @@ class ASIException(Exception):
         return f"{self.code} -> {self.message}"
 
 
-class TigerController:
+class TigerController(ASIScanMixin):
     """Tiger Controller class"""
+
+    scan_family = "tiger"
 
     def __init__(self, com_port: str, baud_rate: int, verbose: bool = False) -> None:
         """Initialize the Tiger Controller class
@@ -144,6 +149,14 @@ class TigerController:
 
         #: threading.Event.set(): Set the safe_to_write event
         self.safe_to_write.set()
+
+        #: threading.Lock: Exclusive ownership of a complete command/reply pair.
+        self._transaction_lock = threading.Lock()
+        self._transaction_admission_lock = threading.Lock()
+        self._transaction_waiters = 0
+        #: int | None: Thread awaiting the reply to its command.
+        self._transaction_owner: int | None = None
+        super().__init__(self.serial)
 
         #: float: Last time a command was sent to the Tiger Controller
         self._last_cmd_send_time = time.perf_counter()
@@ -383,29 +396,111 @@ class TigerController:
         if self.verbose:
             print(message)
 
-    def send_command(self, cmd: str) -> None:
+    def _begin_transaction(self) -> None:
+        """Reserve the serial connection until this thread consumes its reply."""
+        with self._transaction_admission_lock:
+            self._transaction_waiters += 1
+        try:
+            self._transaction_lock.acquire()
+        finally:
+            with self._transaction_admission_lock:
+                self._transaction_waiters -= 1
+        self._transaction_owner = threading.get_ident()
+        self.safe_to_write.clear()
+
+    def try_position_readback(self, axes: list[str]) -> "dict[str, float] | None":
+        """Attempt one bounded WHERE transaction without delaying queued commands.
+
+        Parameters
+        ----------
+        axes : list[str]
+            Physical axes to read together, in the controller's known order.
+
+        Returns
+        -------
+        dict or None
+            Confirmed coordinates in ASI units, or None for a busy connection or
+            unsupported timeout/axis configuration. Invalid replies raise instead
+            of returning cached coordinates. Existing serial timeouts are preserved.
+        """
+        if not self.default_axes_sequence or not axes:
+            return None
+        ordered = [axis for axis in self.default_axes_sequence if axis in axes]
+        if set(ordered) != set(axes):
+            return None
+        with self._transaction_admission_lock:
+            if self._transaction_waiters or not self._transaction_lock.acquire(False):
+                return None
+        self._transaction_owner = threading.get_ident()
+        self.safe_to_write.clear()
+        try:
+            # Never alter the timeout of a connection shared with other devices.
+            # One read plus one write is bounded by two seconds with these limits.
+            for timeout in (self.serial.timeout, self.serial.write_timeout):
+                if not isinstance(timeout, (int, float)) or not 0 < timeout <= 1:
+                    return None
+            self.serial.reset_input_buffer()
+            command = f"WHERE {' '.join(ordered)}\r".encode("ascii")
+            if self.serial.write(command) != len(command):
+                raise ASIException("Incomplete position query write")
+            response = self.serial.read_until(b"\n", 256)
+            if not response.endswith(b"\n"):
+                raise ASIException("Incomplete position query reply")
+            fields = response.decode("ascii").split()
+            if len(fields) != len(ordered) + 1 or fields[0] != ":A":
+                raise ASIException("Invalid position query reply")
+            positions = dict(zip(ordered, map(float, fields[1:])))
+            if not all(math.isfinite(value) for value in positions.values()):
+                raise ASIException("Nonfinite position query reply")
+            return positions
+        finally:
+            self._end_transaction()
+
+    def _end_transaction(self) -> None:
+        """Release a completed or failed transaction, including waiting callers."""
+        self._transaction_owner = None
+        self.safe_to_write.set()
+        self._transaction_lock.release()
+
+    def send_command(self, cmd: str, *, strict: bool = False) -> None:
         """Send a serial command to the device.
 
         Parameters
         ----------
         cmd : str
             Serial command to send to the device
-        """
-        # always reset the buffers before a new command is sent
-        self.safe_to_write.wait()
-        self.safe_to_write.clear()
-        self.serial.read_all()
-        self.serial.reset_input_buffer()
-        self.serial.reset_output_buffer()
+        strict : bool, optional
+            Propagate write timeouts for checked illumination operations.
 
-        # send the serial command to the controller
-        self.report_to_console(cmd)
-        command = bytes(f"{cmd}\r", encoding="ascii")
+        Notes
+        -----
+        The calling thread must consume the reply with ``read_response`` before
+        sending another command. An Event cannot enforce this ownership: waking
+        multiple waiters lets them all pass ``wait`` before one clears it.
+        """
+        self._begin_transaction()
         try:
-            self.serial.write(command)
-        except SerialTimeoutException as e:
-            print(f"Tiger Controller -- SerialTimeoutException: {e}")
-            pass
+            # Buffer operations belong to the transaction, too: they must not
+            # discard another thread's pending response.
+            try:
+                self._guard_scan_mutation(cmd)
+            except ScanError as error:
+                # Preserve the exception contract of legacy stage/device callers.
+                raise ASIException(str(error)) from error
+            self.serial.read_all()
+            self.serial.reset_input_buffer()
+            self.serial.reset_output_buffer()
+            self.report_to_console(cmd)
+            command = bytes(f"{cmd}\r", encoding="ascii")
+            try:
+                self.serial.write(command)
+            except SerialTimeoutException as e:
+                if strict:
+                    raise
+                print(f"Tiger Controller -- SerialTimeoutException: {e}")
+        except BaseException:
+            self._end_transaction()
+            raise
 
     def read_response(self) -> str:
         """Read a line from the serial response.
@@ -415,8 +510,14 @@ class TigerController:
         str
             Response from the serial port
         """
-        response = self.serial.readline()
-        self.safe_to_write.set()
+        # Preserve standalone reads while preventing them from consuming a
+        # response owned by another thread.
+        if self._transaction_owner != threading.get_ident():
+            self._begin_transaction()
+        try:
+            response = self.serial.readline()
+        finally:
+            self._end_transaction()
 
         try:
             response = response.decode(encoding="ascii")
@@ -711,7 +812,10 @@ class TigerController:
         """
         self.send_command(f"SPEED {axis}?")
         response = self.read_response()
-        return float(response.split("=")[1])
+        try:
+            return number_assignment(response, axis)
+        except ScanError as error:
+            raise ASIException(str(error)) from error
 
     def get_encoder_counts_per_mm(self, axis: str) -> float:
         """Get encoder counts pre mm of axis
@@ -729,95 +833,10 @@ class TigerController:
 
         self.send_command(f"CNTS {axis}?")
         response = self.read_response()
-        return float(response.split("=")[1].split()[0])
-
-    def scanr(
-        self,
-        start_position_mm: float,
-        end_position_mm: float,
-        enc_divide: float = 0,
-        axis: str = "X",
-    ) -> None:
-        """Set scanr operation mode.
-
-        Parameters
-        ----------
-        start_position_mm : float
-            Start position in mm
-        end_position_mm : float
-            End position in mm
-        enc_divide : float
-            Encoder divide
-        axis : str
-            Stage axis
-        """
-        enc_divide_mm = self.get_encoder_counts_per_mm(axis)
-        if enc_divide == 0:
-            enc_divide = enc_divide_mm
-        else:
-            enc_divide = int(enc_divide * enc_divide_mm)
-
-        command = (
-            f"SCANR "
-            f"X={round(start_position_mm, 6)} "
-            f"Y={round(end_position_mm, 6)} "
-            f"Z={round(enc_divide)}"
-        )
-
-        self.send_command(command)
-        self.read_response()
-
-    def scanv(
-        self,
-        start_position_mm: float,
-        end_position_mm: float,
-        number_of_lines: float,
-        overshoot: float = 1.0,
-        axis: str = "X",
-    ) -> None:
-        """Set scanv operation mode.
-
-        Parameters
-        ----------
-        start_position_mm : float
-            Start position in mm
-        end_position_mm : float
-            End position in mm
-        number_of_lines : float
-            Number of lines
-        overshoot : float
-            Overshoot
-        axis : str
-            Stage axis
-        """
-        command = (
-            f"SCANV "
-            f"X={round(start_position_mm, 6)} "
-            f"Y={round(end_position_mm, 6)} "
-            f"Z={round(number_of_lines, 6)}"
-            f"F={round(overshoot, 6)}"
-        )
-
-        self.send_command(command)
-        self.read_response()
-
-    def start_scan(self, axis: str, is_single_axis_scan: bool = True) -> None:
-        """Start scan
-
-        Parameters
-        ----------
-        axis : str
-            Stage axis
-        is_single_axis_scan : bool
-            If True, will only scan on one axis
-        """
-        self.send_command("SCAN")
-        self.read_response()
-
-    def stop_scan(self) -> None:
-        """Stop scan."""
-        self.send_command("SCAN P")
-        self.read_response()
+        try:
+            return number_assignment(response, axis)
+        except ScanError as error:
+            raise ASIException(str(error)) from error
 
     def is_moving(self) -> bool:
         """Check to see if the stage is moving.
@@ -922,7 +941,7 @@ class TigerController:
         Parameters
         ----------
         speed : int
-            Speed of the filter wheel. The speed can be set to one of the following values:
+            Speed of the filter wheel, using one of the following values:
         - 0: Default - directly set and saved AU, AD, and VR parameters are used.
         - 1: Slowest and smoothest switching speed.
         - 2 to 8: Intermediate switching speeds.
@@ -1005,8 +1024,26 @@ class TigerController:
         self.send_command(f"6 M E = {axis}\r")
         self.read_response()
         # CCA Y=2 sets this axis as an output
-        self.send_command(f"6 CCA Y=2 Z=64\r")
+        self.send_command("6 CCA Y=2 Z=64\r")
         self.read_response()
+
+    def command_checked(self, command: str) -> None:
+        """Require an acknowledgement for an illumination blanking command.
+
+        Parameters
+        ----------
+        command : str
+            ASI command that returns an :A acknowledgement on success.
+        """
+        self.send_command(command, strict=True)
+        response = self.read_response()
+        if not response or response.split()[0] != ":A":
+            raise ASIException(f"Missing ASI acknowledgement: {response!r}")
+
+    def logic_card_off_checked(self, axis: str) -> None:
+        """Blank a logic output only after acknowledging both commands."""
+        self.command_checked(f"6 M E = {int(axis) + 32}\r")
+        self.command_checked("6 CCA Z=0\r")
 
     def logic_card_off(self, axis: str):
         """Turn off the logic card output
@@ -1058,14 +1095,15 @@ class TigerController:
         rise_time: int = 0,
     ) -> None:
         """Programs the analog waveforms using SAA, SAO, SAP, and SAF
-        Default waveform is a sawtooth waveform with an amplitude of 1V, an offset of 0.5V and period of 10 ms
+        Default waveform is a sawtooth with amplitude 1V, offset 0.5V,
+        and period 10 ms.
 
         Parameters
         ----------
         axis: str
             Tiger Controller axis
         waveform: int
-            Type of waveform pattern according to https://asiimaging.com/docs/commands/sap
+            Waveform pattern: https://asiimaging.com/docs/commands/sap
             Bit 7 set (+128) means the waveform is triggered externally
         amplitude: int
             amplitude of the waveform in mV
@@ -1076,7 +1114,7 @@ class TigerController:
         rise_time: int
             for Variable Triangle (132), sets rise time of waveform
         """
-        # takes amplitude and offset from navigate and modifies them to how the TG-1000 takes them
+        # Convert Navigate amplitude and offset to TG-1000 conventions.
         if waveform % 128 == 3:
             offset = 0.5 * (offset + amplitude)
 
@@ -1118,7 +1156,7 @@ class TigerController:
         0: stops waveforms if they are running
         1: starts generating the waveform pattern
         2: waveform only runs for one cycle, then waits for another trigger
-        3: starts generating the waveform pattern, restarts the other waveform on the same card
+        3: starts this waveform and restarts the other waveform on the same card
         4: starts generating the waveform, free running after the trigger
 
         Parameters
@@ -1233,7 +1271,7 @@ class TigerController:
             "6 m e = 2",
             "6 cca y = 8 z = 10",
             "6 ccb x = 1 y = 192",
-            # Cell 3, delay cell that is used to sync up the loop after Galvo initialization
+            # Cell 3 synchronizes the loop after galvo initialization.
             # Delay time is based on the start delay variable (in 1/4 ms)
             "6 m e = 3",
             f"6 cca y = 9 z = {start_delay}",
@@ -1295,12 +1333,12 @@ class TigerController:
                 "6 m e = 36",
                 "6 cca y = 0",
                 # Cell 4, One-shot that stays high for num_cycles clock cycles
-                # Trigger inputs is cell 3 and Clock input is the inverse of PLC axis 4 (36+64)
+                # Trigger: cell 3; clock: inverse of PLC axis 4 (36+64).
                 "6 m e = 4",
                 f"6 cca y = 14 z = {num_cycles}",
                 "6 ccb x = 3 y = 100",
                 # Cell 5, AND cell used to check if the loop is still operating
-                # Cell inputs are the output of cell 4 and the inverse of PLC axis 4 (36+64)
+                # Inputs: cell 4 and inverse of PLC axis 4 (36+64).
                 # Triggers with every stage sync signal
                 "6 m e = 5",
                 "6 cca y = 5",
@@ -1359,7 +1397,7 @@ class TigerController:
         logger.debug("Waiting for loop to finish...")
         bit4 = 1
         while bit4 == 1:
-            self.send_command(f"6 rdadc z?")
+            self.send_command("6 rdadc z?")
             # returns 16-bit integer indicating state of all 16 cells,
             # where the 4th least significant bit gives the value of cell 4
             response = self.read_response()

@@ -6,6 +6,7 @@ camera_device_types = {
     "Hamamatsu ORCA Quest 2": ("HamamatsuOrcaQuest2", "hamamatsu"),
     "Hamamatsu Flash 4.0": ("HamamatsuOrca", "hamamatsu"),
     "Photometrics Iris 15B": ("Photometrics", "photometrics"),
+    "Prodrive Yooka 21F": ("ProdriveYooka21F", "prodrive"),
     "Ximea MU196MR-ON": ("MU196XR", "ximea"),
     "Virtual Device": ("Synthetic", "synthetic"),
 }
@@ -25,6 +26,20 @@ camera_hardware_widgets = {
         "string",
         None,
         "*Photometrics Iris 15B only",
+    ],
+    "hardware/cti_path": [
+        "GenTL Producer (.cti)",
+        "Input",
+        "string",
+        None,
+        "*Prodrive Yooka: installed vendor GenTL producer path",
+    ],
+    "hardware/trigger_source": [
+        "External Trigger Source",
+        "Input",
+        "string",
+        None,
+        "*Prodrive Yooka: exact input name matching the installed wiring",
     ],
     "defect_correct_mode": [
         "Defect Correct Mode",
@@ -191,6 +206,7 @@ stage_device_types = {
     "ThorLabs KCube Inertial Device KIM001": ("KIM001", "thorlabs"),
     "ThorLabs KCube Inertial Device KST101": ("KST101", "thorlabs"),
     "ThorLabs Kinesis Stepper Motor (Serial)": ("KINESIS", "thorlabs"),
+    "Zaber ASCII Controller": ("Zaber", "zaber"),
     "Virtual Device": ("Synthetic", "synthetic"),
 }
 

@@ -30,6 +30,7 @@
 # POSSIBILITY OF SUCH DAMAGE.
 
 # Standard Library imports
+from contextlib import nullcontext
 import logging
 import math
 import importlib  # noqa: F401
@@ -37,6 +38,7 @@ from multiprocessing.managers import ListProxy
 import reprlib
 import threading
 import time
+from math import isfinite
 from typing import Any, Dict, List, Optional
 
 # Third-party imports
@@ -44,6 +46,11 @@ import numpy as np
 
 # Local application imports
 from navigate.model.devices.camera.format import CameraImageFormat
+from navigate.model.devices.laser.software import (
+    SoftwareControlledLaser,
+    blank_laser_illumination,
+)
+from navigate.model.metadata_sources.laser_metadata import LaserMetadata
 
 from navigate.config.device_refs import DEVICE_REFERENCE_FIELDS
 from navigate.model.device_startup_functions import load_devices, start_device
@@ -97,6 +104,9 @@ class Microscope:
 
         #: dict: Configuration dictionary.
         self.configuration = configuration
+
+        #: LaserMetadata: Acquisition-local requested and confirmed laser settings.
+        self.laser_metadata = LaserMetadata()
 
         #: SharedNDArray: Buffer for image data.
         self.data_buffer = None
@@ -512,7 +522,7 @@ class Microscope:
             if name in parameters:
                 value = parameters[name]
                 if value == "Unknown":
-                    # if value is unknown, we don't set it, because the camera doesn't support it
+                    # Unknown means this setting is unsupported by the camera.
                     continue
                 if self.camera.set_advanced_setting(name, value) != value:
                     raise RuntimeError(f"Saved camera {name} was not confirmed.")
@@ -523,6 +533,21 @@ class Microscope:
             for value in (read_setting(name),)
             if value is not None
         }
+        if "cooling" in parameters:
+            self.camera.set_cooling(parameters["cooling"])
+        if "output_triggers" in parameters and not getattr(self, "is_synthetic", False):
+            confirmed = self.camera.set_output_triggers(parameters["output_triggers"])
+            parameters["output_triggers"] = confirmed
+            from navigate.model.devices.camera.hamamatsu_outputs import applicable
+
+            for number, fields in confirmed["connectors"].items():
+                for key, value in fields.items():
+                    if applicable(key, fields):
+                        self._camera_settings_metadata[
+                            f"output_trigger_{number}_{key}"
+                        ] = value
+            for key, value in confirmed.get("shared", {}).items():
+                self._camera_settings_metadata[f"output_trigger_{key}"] = value
         return self.camera.get_image_format()
 
     def prepare_acquisition(self) -> dict:
@@ -546,6 +571,8 @@ class Microscope:
         self.acquisition_focus_restore_position = None
         self.get_available_channels()
 
+        self.prepare_laser_settings()
+
         if self.camera.is_acquiring:
             self.camera.close_image_series()
         image_format = self.configure_camera()
@@ -565,6 +592,23 @@ class Microscope:
         logger.debug(f"Running microscope {self.microscope_name}")
         self.report_camera_settings()
         self.confirm_camera_exposures()
+        if getattr(self.camera, "requires_idle_exposure", False) is True:
+            # Some cameras lock exposure while acquisition is armed. Never stop
+            # and restart behind the receiver: doing so could discard unread
+            # frames. Use a common confirmed exposure or reject before start.
+            selected = [
+                channel for channel in self.channels.values() if channel["is_selected"]
+            ]
+            timings = [self._confirmed_channel_timing(channel) for channel in selected]
+            if not timings or any(timing is None for timing in timings):
+                raise RuntimeError("Camera requires an idle-confirmed exposure")
+            if len({timing.exposure_time for timing in timings}) != 1:
+                raise ValueError(
+                    "This camera requires the same exposure for all selected "
+                    "channels in one acquisition; acquire different exposures "
+                    "separately"
+                )
+            self.set_camera_exposure_time(selected[0])
         waveform = (
             self.calculate_all_waveform()
             if getattr(self.camera, "requires_exposure_confirmation", False) is True
@@ -1044,9 +1088,7 @@ class Microscope:
         self.current_laser_index = channel["laser_index"]
         for k in self.laser:
             self.laser[k].turn_off()
-        self.laser[str(self.laser_wavelength[self.current_laser_index])].set_power(
-            channel["laser_power"]
-        )
+        self.apply_laser_power(channel_key, channel)
         logger.info(
             f"{self.laser_wavelength[self.current_laser_index]} "
             f"nm laser power set to {channel['laser_power']}"
@@ -1066,6 +1108,128 @@ class Microscope:
                 {"f_abs": self.zero_defocus_focus + float(channel["defocus"])},
                 wait_until_done=True,
                 update_focus=False,
+            )
+
+    def begin_laser_acquisition(self) -> None:
+        """Start metadata history once, before a new acquisition's preparation."""
+        self.laser_metadata = LaserMetadata()
+        self._laser_mode_prepared = False
+        self._laser_feedback_requested = set()
+
+    def request_laser_power_feedback(self) -> None:
+        """Republish cached confirmations after an explicit channel edit."""
+        self._laser_feedback_requested = set(self.channels.keys())
+
+    def prepare_laser_settings(self) -> None:
+        """Prepare settings without discarding history on an acquisition restart."""
+        if not isinstance(getattr(self, "laser_metadata", None), LaserMetadata):
+            self.begin_laser_acquisition()
+        lasers = getattr(self, "laser", {})
+        if not lasers:
+            return
+        managed = [
+            laser
+            for laser in lasers.values()
+            if isinstance(laser, SoftwareControlledLaser)
+        ]
+        if managed:
+            blank_laser_illumination(self.shutter, self.laser.values())
+            for laser in managed:
+                laser.prepare_acquisition(
+                    apply_mode=not getattr(self, "_laser_mode_prepared", False)
+                )
+            self._laser_mode_prepared = True
+        for key, channel in self.channels.items():
+            if channel.get("is_selected", False):
+                record = self.describe_laser_power(channel)
+                self.laser_metadata.record(key, record)
+                self._publish_laser_power(key, record)
+
+    def describe_laser_power(self, channel: dict) -> dict:
+        """Describe intent without claiming optical measurements or doing I/O."""
+        wavelength = self.laser_wavelength[channel["laser_index"]]
+        laser = self.laser[str(wavelength)]
+        config = getattr(laser, "device_config", None) or {}
+        source = config.get("power", {}).get("source", "hardware").lower()
+        try:
+            percent = float(channel["laser_power"])
+            if not isfinite(percent):
+                percent = None
+        except (KeyError, TypeError, ValueError):
+            percent = None
+        return {
+            "microscope": self.microscope_name,
+            "wavelength_nm": wavelength,
+            "power_source": source,
+            "bench_mode": (
+                laser.options.bench_mode
+                if isinstance(laser, SoftwareControlledLaser)
+                else False
+            ),
+            "requested_percent": percent,
+            "confirmed_setpoint_mw": None,
+            "measured_power_mw": None,
+            "verification": "pending" if source == "serial" else "unverified_external",
+            "mode": (
+                laser.prepared_mode
+                if isinstance(laser, SoftwareControlledLaser)
+                else None
+            ),
+            "event": "requested",
+        }
+
+    def apply_laser_power(self, channel_key: str, channel: dict) -> None:
+        """Apply channel power and publish a record only after successful I/O."""
+        laser = self.laser[str(self.laser_wavelength[channel["laser_index"]])]
+        transaction = (
+            laser.transaction()
+            if isinstance(laser, SoftwareControlledLaser)
+            else nullcontext()
+        )
+        with transaction:
+            record = self.describe_laser_power(channel)
+            serial_update = (
+                isinstance(laser, SoftwareControlledLaser)
+                and laser.options.power_source == "serial"
+                and laser.needs_power_update(channel["laser_power"])
+            )
+            reopen_shutter = False
+            try:
+                if serial_update:
+                    reopen_shutter = self.shutter.state
+                    blank_laser_illumination(self.shutter, self.laser.values())
+                laser.set_power(channel["laser_power"])
+            except Exception as error:
+                record.update(event="failed", verification="failed", error=str(error))
+                self.laser_metadata.record(channel_key, record)
+                self._publish_laser_power(channel_key, record)
+                # Prevent even a subsequent accidental turn_on call after failure.
+                if isinstance(laser, SoftwareControlledLaser):
+                    laser.invalidate_power()
+                try:
+                    blank_laser_illumination(self.shutter, self.laser.values())
+                except Exception:
+                    logger.exception("Unable to block illumination after laser failure")
+                raise
+            if reopen_shutter:
+                self.shutter.open_shutter()
+            if (
+                isinstance(laser, SoftwareControlledLaser)
+                and laser.power_metadata is not None
+            ):
+                record.update(laser.power_metadata)
+            record["event"] = "prepared"
+            changed = self.laser_metadata.record(channel_key, record)
+            feedback = getattr(self, "_laser_feedback_requested", set())
+            if changed or channel_key in feedback:
+                self._publish_laser_power(channel_key, record)
+            feedback.discard(channel_key)
+
+    def _publish_laser_power(self, channel_key: str, record: dict) -> None:
+        """Send a plain snapshot to the controller's Tk event pump."""
+        if self.output_event_queue is not None:
+            self.output_event_queue.put(
+                ("laser_power", {"channel": channel_key, **record})
             )
 
     def set_camera_exposure_time(self, channel: dict) -> None:
@@ -1260,17 +1424,52 @@ class Microscope:
                 logger.exception("Failed to stop stage device")
                 errors.append(f"{type(e).__name__}: {e}")
 
-        self.central_focus = self.get_stage_position().get("f_pos", self.central_focus)
+        try:
+            position = self.get_stage_position()
+        except Exception as e:
+            # A failed position refresh must not turn an acknowledged stop into
+            # an uncaught exception or publish cached coordinates as fresh.
+            logger.exception("Failed to refresh stage position after stop")
+            errors.append(f"Position refresh after stop: {type(e).__name__}: {e}")
+        else:
+            self.central_focus = position.get("f_pos", self.central_focus)
         return errors
 
-    def get_stage_position(self) -> dict:
+    def get_stage_position(self, *, require_fresh: bool = False) -> dict:
         """Get stage position.
+
+        Parameters
+        ----------
+        require_fresh : bool, optional
+            Require a complete, finite reply from every active stage device.
+            Bypass the acquisition cache and publish it only after all replies
+            validate. Used to anchor relative acquisitions before camera startup.
 
         Returns
         -------
         stage_position : dict
             Dictionary of stage positions.
         """
+        if require_fresh:
+            self.ask_stage_for_position = True
+            fresh = {}
+            for stage, axes in self.stages_list:
+                reply = stage.report_position()
+                for axis in axes:
+                    key = f"{axis}_pos"
+                    try:
+                        value = float(reply[key])
+                        if not isfinite(value):
+                            raise ValueError("Nonfinite stage coordinate")
+                    except (KeyError, TypeError, ValueError) as error:
+                        raise ValueError(
+                            f"A fresh, finite {axis} position is required "
+                            "for a relative stack"
+                        ) from error
+                    fresh[key] = value
+            self.ret_pos_dict.update(fresh)
+            self.ask_stage_for_position = False
+
         if self.ask_stage_for_position:
             for stage, axes in self.stages_list:
                 temp_pos = stage.report_position()
@@ -1439,6 +1638,8 @@ class Microscope:
             del self.galvo[key]
 
         for key in list(self.laser.keys()):
+            if isinstance(self.laser[key], SoftwareControlledLaser):
+                self.laser[key].close()
             del self.laser[key]
 
         for stage, _ in self.stages_list:

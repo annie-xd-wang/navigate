@@ -425,11 +425,14 @@ def property_camera(monkeypatch):
     camera._DCAM__hdcamwait = 0
 
 
-def test_property_discovery_enumerates_sparse_values_without_writes(property_camera):
+@pytest.mark.parametrize("property_id", ["bits_per_channel", 0x00420130])
+def test_property_discovery_enumerates_sparse_values_without_writes(
+    property_camera, property_id
+):
     api, camera, _, queried = property_camera
-    assert camera.get_property_values("bits_per_channel") == (8.0, 12.0, 16.0)
+    assert camera.get_property_values(property_id) == (8.0, 12.0, 16.0)
     assert queried == [(8.0, 0), (8.0, 0x01000000), (12.0, 0x01000000)]
-    assert camera.is_property_writable("bits_per_channel") is True
+    assert camera.is_property_writable(property_id) is True
 
 
 def test_property_discovery_reports_fixed_and_read_only(property_camera):
@@ -663,3 +666,23 @@ def test_invalid_quantization_tolerance_never_writes(monkeypatch, tolerance):
     camera.prop_setgetvalue = Mock(side_effect=AssertionError("Unexpected write"))
     with pytest.raises(ValueError, match="tolerance"):
         camera.set_property_value("exposure_time", 0.001, absolute_tolerance=tolerance)
+
+
+@pytest.mark.parametrize("stop_result,release_result", [(-1, 1), (1, -1), (-1, -1)])
+def test_legacy_stop_failures_release_and_do_not_latch_receipt_owner(
+    monkeypatch, stop_result, release_result
+):
+    api, _ = load_api(monkeypatch)
+    monkeypatch.setattr(api.DCAM, "__del__", lambda self: None)
+    camera = api.DCAM.__new__(api.DCAM)
+    camera._DCAM__hdcam = 1
+    state = camera._receipt_state()
+    state.started(2)
+    release = Mock(return_value=release_result)
+    monkeypatch.setattr(api, "dcamcap_stop", Mock(return_value=stop_result))
+    monkeypatch.setattr(api, "dcambuf_release", release)
+    assert camera.stop_acquisition() is (stop_result > 0 and release_result > 0)
+    release.assert_called_once()
+    assert state.running is (stop_result <= 0)
+    assert state.blocked_reason is None and state.legacy_cleanup_unconfirmed
+    state.check_start(2)

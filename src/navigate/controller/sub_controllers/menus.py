@@ -57,6 +57,10 @@ from navigate.view.popups.camera_setting_popup import (
     AdvancedCameraSettingPopup,
 )
 from navigate.view.popups.stages_advanced_popup import AdvancedStageParametersPopup
+from navigate.view.popups.laser_setting_popup import AdvancedLaserSettingPopup
+from navigate.controller.sub_controllers.laser_settings import (
+    AdvancedLaserSettingController,
+)
 from navigate.view.popups.diagnostics_popup import DiagnosticsPopup
 from navigate.view.popups.gui_settings_popup import GuiSettingsPopup
 from navigate.controller.sub_controllers.gui_settings_popup import (
@@ -87,7 +91,6 @@ from navigate.controller.sub_controllers.camera_settings import (
 from navigate.tools.file_functions import save_yaml_file, load_yaml_file
 from navigate.tools.decorators import FeatureList
 from navigate.tools.common_functions import load_module_from_file, combine_funcs
-
 
 # Misc. Local Imports
 from navigate.config.config import (
@@ -298,7 +301,9 @@ class MenuController(GUIController):
                 "add_separator_3": [None, None, None, None, None],
                 "Quit": [
                     "standard",
-                    lambda *args: self.parent_controller.acquire_bar_controller.exit_program(),
+                    lambda *args: (
+                        self.parent_controller.acquire_bar_controller.exit_program()
+                    ),
                     "Control+q",
                     "<Control-q>",
                     "<Control_L-q>",
@@ -439,6 +444,13 @@ class MenuController(GUIController):
             self.view.menubar.menu_window: {
                 "Online Documentation": ["standard", self.popup_help, None, None, None],
                 "Setting": ["standard", self.popup_gui_settings, None, None, None],
+                "Continuous Slab…": [
+                    "standard",
+                    self.popup_continuous_slab,
+                    None,
+                    None,
+                    None,
+                ],
                 "add_separator_0": ["standard", None, None, None, None],
                 "Select Channel Settings": [
                     "standard",
@@ -552,9 +564,9 @@ class MenuController(GUIController):
 
         # Create a variable to track histogram state
         self.histogram_enabled = tk.BooleanVar(
-            value=self.parent_controller.configuration["gui"].get("histogram", {}).get(
-                "enabled", True
-            )
+            value=self.parent_controller.configuration["gui"]
+            .get("histogram", {})
+            .get("enabled", True)
         )
 
         # Add radiobuttons to the histogram submenu
@@ -577,9 +589,9 @@ class MenuController(GUIController):
 
         # Create a variable to track MIP display state.
         self.mip_enabled = tk.BooleanVar(
-            value=self.parent_controller.configuration["gui"].get("mip_display", {}).get(
-                "enabled", True
-            )
+            value=self.parent_controller.configuration["gui"]
+            .get("mip_display", {})
+            .get("enabled", True)
         )
 
         # Add radiobuttons to the histogram submenu
@@ -683,6 +695,10 @@ class MenuController(GUIController):
             None,
             None,
         ]
+
+        configuration_dict[self.view.menubar.menu_resolution][
+            "Advanced Laser Settings"
+        ] = ["standard", self.popup_advanced_laser_setting, None, None, None]
 
         self.populate_menu(configuration_dict)
 
@@ -838,22 +854,51 @@ class MenuController(GUIController):
 
     @log_function_call
     def open_folder(self, path: str) -> None:
-        """Open folder in file explorer.
+        """Open a folder in the system file manager without waiting for it to exit.
 
         Parameters
         ----------
         path : str
             Path to folder.
         """
+        system = platform.system()
+        if system == "Darwin":
+            command = ["open", "--", path]
+        elif system == "Windows":
+            command = ["explorer", path]
+        else:
+            command = ["xdg-open", path]
+
+        def report_error(reason: str) -> None:
+            """Log the failure and show the manual path on the Tk thread."""
+            logger.warning("Could not open folder %s: %s", path, reason)
+            messagebox.showerror(
+                title="Unable to Open Folder",
+                message=f"Could not open the file manager: {reason}\n\n"
+                f"Open this folder manually:\n{path}",
+            )
+
         try:
-            if platform.system() == "Darwin":  # macOS
-                subprocess.check_call(["open", "--", path])
-            elif platform.system() == "Windows":  # Windows
-                subprocess.check_call(["explorer", path])
-            else:
-                print("Unsupported platform.")
-        except subprocess.CalledProcessError:
-            pass
+            # Desktop launchers can stay alive while the file manager is open.
+            # Waiting here would block the Tk event loop.
+            process = subprocess.Popen(command)
+        except OSError as error:
+            report_error(str(error))
+            return
+
+        if system == "Windows":
+            # Preserve Explorer's existing fire-and-forget behavior.
+            return
+
+        def check_launcher() -> None:
+            """Check completion without blocking or leaving the Tk thread."""
+            returncode = process.poll()
+            if returncode is None:
+                self.view.after(100, check_launcher)
+            elif returncode:
+                report_error(f"Launcher exited with status {returncode}.")
+
+        check_launcher()
 
     @log_function_call
     def open_log_files(self) -> None:
@@ -1080,7 +1125,23 @@ class MenuController(GUIController):
             return
 
         popup = GuiSettingsPopup(self.view)
-        self.parent_controller.gui_settings_popup_controller = GuiSettingsPopupController(
+        self.parent_controller.gui_settings_popup_controller = (
+            GuiSettingsPopupController(popup, self.parent_controller)
+        )
+
+    def popup_continuous_slab(self) -> None:
+        """Open or raise the separate calibrated slab setup window."""
+        existing = getattr(self.parent_controller, "continuous_slab_controller", None)
+        if existing is not None:
+            existing.showup()
+            return
+        from navigate.controller.sub_controllers.continuous_slab import (
+            ContinuousSlabController,
+        )
+        from navigate.view.popups.continuous_slab_popup import ContinuousSlabPopup
+
+        popup = ContinuousSlabPopup(self.view)
+        self.parent_controller.continuous_slab_controller = ContinuousSlabController(
             popup, self.parent_controller
         )
 
@@ -1229,37 +1290,37 @@ class MenuController(GUIController):
     @log_function_call
     def popout_camera_display(self) -> None:
         """Pop out camera display."""
-        tab_index = self._popout_tab(tab_name="Camera", window="right")
+        self._popout_tab(tab_name="Camera", window="right")
 
     @log_function_call
     def popout_mip_display(self) -> None:
         """Pop out MIP display."""
-        tab_index = self._popout_tab(tab_name="MIP", window="right")
+        self._popout_tab(tab_name="MIP", window="right")
 
     @log_function_call
     def popout_waveform_display(self) -> None:
         """Pop out waveform display."""
-        tab_index = self._popout_tab(tab_name="Waveforms", window="right")
+        self._popout_tab(tab_name="Waveforms", window="right")
 
     @log_function_call
     def popout_channel_settings(self) -> None:
         """Pop out camera display."""
-        tab_index = self._popout_tab(tab_name="Channels", window="left")
+        self._popout_tab(tab_name="Channels", window="left")
 
     @log_function_call
     def popout_camera_settings(self) -> None:
         """Pop out camera display."""
-        tab_index = self._popout_tab(tab_name="Camera Settings", window="left")
+        self._popout_tab(tab_name="Camera Settings", window="left")
 
     @log_function_call
     def popout_stage_settings(self) -> None:
         """Pop out camera display."""
-        tab_index = self._popout_tab(tab_name="Stage Control", window="left")
+        self._popout_tab(tab_name="Stage Control", window="left")
 
     @log_function_call
     def popout_multiposition_settings(self) -> None:
         """Pop out camera display."""
-        tab_index = self._popout_tab(tab_name="Multiposition", window="left")
+        self._popout_tab(tab_name="Multiposition", window="left")
 
     @log_function_call
     def popup_feature_list_setting(self) -> None:
@@ -1345,7 +1406,9 @@ class MenuController(GUIController):
             self.parent_controller,
             persist_feature_list_edits=True,
         )
-        self.parent_controller.features_popup_controller.populate_feature_list(feature_id)
+        self.parent_controller.features_popup_controller.populate_feature_list(
+            feature_id
+        )
 
     @log_function_call
     def load_feature_list(self) -> None:
@@ -1557,6 +1620,17 @@ class MenuController(GUIController):
             self.parent_controller,
             "advanced_camera_setting_controller",
             advanced_camera_setting_controller,
+        )
+
+    @log_function_call
+    def popup_advanced_laser_setting(self) -> None:
+        """Open or raise the advanced laser settings popup."""
+        if hasattr(self.parent_controller, "advanced_laser_setting_controller"):
+            self.parent_controller.advanced_laser_setting_controller.showup()
+            return
+        popup = AdvancedLaserSettingPopup(self.view)
+        self.parent_controller.advanced_laser_setting_controller = (
+            AdvancedLaserSettingController(popup, self.parent_controller)
         )
 
     @log_function_call

@@ -205,6 +205,14 @@ class Controller:
         #: mp.Queue: Single-slot, latest-value transport for autofocus plotting.
         self.autofocus_progress_queue = mp.Queue(1)
 
+        #: mp.Queue: Replaceable idle stage readbacks, separate from control events.
+        self.stage_position_queue = mp.Queue(1)
+        #: mp.Queue: Latest received stack plane, separate from control events.
+        self.stack_progress_queue = mp.Queue(1)
+        #: Disposable thumbnails; never share the control queue or writer buffers.
+        self.slab_preview_queue = mp.Queue(1)
+        self._stage_position_valid_after = time.monotonic()
+
         #: Manager: A shared memory manager
         self.manager = Manager()
 
@@ -242,6 +250,9 @@ class Controller:
                 self.configuration,
                 event_queue=self.event_queue,
                 autofocus_progress_queue=self.autofocus_progress_queue,
+                stage_position_queue=self.stage_position_queue,
+                stack_progress_queue=self.stack_progress_queue,
+                slab_preview_queue=self.slab_preview_queue,
                 log_queue=log_queue,
             )
         else:
@@ -251,6 +262,9 @@ class Controller:
                 self.configuration,
                 event_queue=self.event_queue,
                 autofocus_progress_queue=self.autofocus_progress_queue,
+                stage_position_queue=self.stage_position_queue,
+                stack_progress_queue=self.stack_progress_queue,
+                slab_preview_queue=self.slab_preview_queue,
                 log_queue=log_queue,
             )
 
@@ -297,6 +311,11 @@ class Controller:
         #: AcquireBarController: Acquire Bar Sub-Controller.
         self.acquire_bar_controller = AcquireBarController(self.view.acquire_bar, self)
 
+        from navigate.controller.slab_acquisition import SlabCommandBridge
+
+        #: SlabCommandBridge: Separate slab lifecycle; no legacy image-pipe capture.
+        self.slab_command_bridge = SlabCommandBridge(self)
+
         #: ChannelsTabController: Channels Tab Sub-Controller.
         self.channels_tab_controller = ChannelsTabController(
             self.view.settings.channels_tab, self
@@ -315,6 +334,10 @@ class Controller:
         self.histogram_controller = HistogramController(
             self.view.camera_waveform.camera_tab.histogram, self
         )
+
+        from navigate.controller.slab_preview import SlabImageFeedback
+
+        self.slab_image_feedback = SlabImageFeedback(self)
 
         #: MIPSettingController: MIP Settings Tab Sub-Controller.
         self.mip_setting_controller = MIPViewController(
@@ -414,6 +437,10 @@ class Controller:
         self.window_height = 0
         self.view.root.after(5000, self.enable_resize)
         self.view.root.bind("<Configure>", self.resize)
+        self.threads_pool.createThread(
+            resourceName="model",
+            target=lambda: self.model.start_stage_position_monitor(),
+        )
 
     def use_asi_model(self) -> bool:
         """Check if the model uses ASI hardware.
@@ -466,6 +493,45 @@ class Controller:
         if result["microscope"] == selected and data is not None:
             self.data_buffer = data
             self.img_height, self.img_width = data[0].shape
+
+    def dispatch_laser_advanced_settings(
+        self, request: dict, callback: Callable
+    ) -> None:
+        """Run laser I/O on the model worker and deliver results on Tk.
+
+        Parameters
+        ----------
+        request : dict
+            Identity-tagged query or modulation mode change.
+        callback : callable
+            Main-thread callback receiving a snapshot or an error.
+        """
+        request = dict(request)
+        busy_at_dispatch = self.acquire_bar_controller.is_acquiring
+        self._laser_settings_pending = getattr(self, "_laser_settings_pending", 0) + 1
+
+        def finish(result: dict) -> None:
+            self._laser_settings_pending -= 1
+            callback(result)
+
+        def worker() -> None:
+            try:
+                if busy_at_dispatch:
+                    raise RuntimeError(
+                        "Stop acquisition to read or change laser settings."
+                    )
+                result = self.model.laser_advanced_settings(request)
+            except Exception as error:
+                result = dict(
+                    request, identity=None, connection="unavailable", error=str(error)
+                )
+            self._run_on_main_thread(finish, result, wait=False)
+
+        try:
+            self.threads_pool.createThread("model", worker)
+        except Exception:
+            self._laser_settings_pending -= 1
+            raise
 
     def dispatch_camera_advanced_settings(
         self, request: dict, callback: Callable
@@ -536,6 +602,9 @@ class Controller:
                 return False
             if command == "acquire":
                 self.launch_additional_microscopes()
+                channels = getattr(self, "channels_tab_controller", None)
+                if channels is not None:
+                    channels.begin_stack_progress(result["capture_token"])
             return True
 
         accepted = self._run_on_main_thread(accept_preparation, wait=True)
@@ -703,12 +772,18 @@ class Controller:
         """
         if not self._event_pump_running:
             return
-        self._drain_main_thread_dispatch_queue()
-        self.update_event()
-        if self._event_pump_running:
-            self._event_pump_after_id = self.view.root.after(
-                20, self._schedule_event_pump
-            )
+        try:
+            self._drain_main_thread_dispatch_queue()
+            self.update_event()
+            if hasattr(self, "stage_controller"):
+                self.stage_controller.refresh_position_telemetry_status()
+        except Exception:
+            logger.exception("GUI event-pump iteration failed; continuing")
+        finally:
+            if self._event_pump_running:
+                self._event_pump_after_id = self.view.root.after(
+                    20, self._schedule_event_pump
+                )
 
     def _stop_event_pump(self) -> None:
         """Stop the Tk event queue polling loop.
@@ -718,6 +793,8 @@ class Controller:
         None
         """
         self._event_pump_running = False
+        if feedback := getattr(self, "slab_image_feedback", None):
+            feedback.shutdown()
         self._drain_main_thread_dispatch_queue()
         if self._event_pump_after_id:
             try:
@@ -738,6 +815,8 @@ class Controller:
         -------
         None
         """
+        if feedback := getattr(self, "slab_image_feedback", None):
+            feedback.close()
         self.camera_view_controller.image_count = 0
         self.mip_setting_controller.image_count = 0
         self.acquire_bar_controller.progress_bar(
@@ -873,6 +952,9 @@ class Controller:
             ``True`` when the microscope or zoom is updated successfully,
             otherwise ``False``.
         """
+        slab_bridge = getattr(self, "slab_command_bridge", None)
+        if slab_bridge is not None and slab_bridge.block_legacy("change_microscope"):
+            return False
         if self.configuration_controller.change_microscope(microscope_name):
             supported_zoom = list(
                 self.configuration_controller.get_zoom_value_list(microscope_name)
@@ -1000,6 +1082,9 @@ class Controller:
         -------
         None
         """
+        slab_bridge = getattr(self, "slab_command_bridge", None)
+        if slab_bridge is not None and slab_bridge.block_legacy("load_experiment"):
+            return
         # read the new file and update info of the configuration dict
         if not in_initialize:
             update_config_dict(
@@ -1061,6 +1146,9 @@ class Controller:
             Concatenated warning message if validation fails, otherwise an empty
             string.
         """
+        slab_bridge = getattr(self, "slab_command_bridge", None)
+        if slab_bridge is not None and slab_bridge.block_legacy("save_experiment"):
+            return "Cancel the active slab before updating experiment settings."
         microscope_name = self.configuration["experiment"]["MicroscopeState"][
             "microscope_name"
         ]
@@ -1229,6 +1317,9 @@ class Controller:
             self.acquire_bar_controller.stop_acquire()
             # self.menu_controller.feature_id_val.set(0)
 
+        if hasattr(self, "advanced_laser_setting_controller"):
+            self.advanced_laser_setting_controller.set_acquisition_state(mode != "stop")
+
     def execute(self, command: str, *args: Any) -> Any:
         """Handle controller commands from sub-controllers and UI callbacks.
 
@@ -1249,8 +1340,37 @@ class Controller:
             as ``"get_stage_position"``, return structured data.
         """
 
+        slab_bridge = getattr(self, "slab_command_bridge", None)
+        if slab_bridge is not None:
+            if command in slab_bridge.COMMANDS:
+                return slab_bridge.dispatch(command, *args)
+            if slab_bridge.block_legacy(command):
+                return
+        if command in ("acquire", "acquire_and_save") and (
+            getattr(self.acquire_bar_controller, "mode", None) == "continuous-slab"
+        ):
+            self.menu_controller.popup_continuous_slab()
+            return
+
         if command == "camera_advanced_settings":
             self.dispatch_camera_advanced_settings(*args)
+            return
+        if command == "laser_advanced_settings":
+            self.dispatch_laser_advanced_settings(*args)
+            return
+        # A queued readback must never overwrite a newer user command/target.
+        self._stage_position_valid_after = time.monotonic()
+        if command in (
+            "acquire",
+            "acquire_and_save",
+            "autofocus",
+            "tony_wilson",
+        ) and getattr(self, "_laser_settings_pending", 0):
+            if command in ("acquire", "acquire_and_save"):
+                self.acquire_bar_controller.stop_acquire()
+            messagebox.showinfo(
+                "Laser settings", "Wait for the laser settings request to finish."
+            )
             return
         if command in (
             "acquire",
@@ -1273,11 +1393,25 @@ class Controller:
             args[0] : dict
                 dict = {'x': value, 'y': value, 'z': value, 'theta': value, 'f': value}
             """
-            self.threads_pool.createThread(
-                resourceName="model",
-                target=self.move_stage,
-                args=({args[1] + "_abs": args[0]},),
+            self._stage_position_moves_pending = (
+                getattr(self, "_stage_position_moves_pending", 0) + 1
             )
+
+            def finish_move() -> None:
+                self._stage_position_moves_pending -= 1
+                self._stage_position_valid_after = time.monotonic()
+
+            def move() -> None:
+                try:
+                    self.move_stage({args[1] + "_abs": args[0]})
+                finally:
+                    self._run_on_main_thread(finish_move)
+
+            try:
+                self.threads_pool.createThread(resourceName="model", target=move)
+            except Exception:
+                finish_move()
+                raise
 
         elif command == "stop_stage":
             """Creates a thread and uses it to call the model to stop stage"""
@@ -2188,6 +2322,7 @@ class Controller:
             ax = axis.split("_")[0]
             stage_gui_dict[ax] = val
         self.stage_controller.set_position_silent(stage_gui_dict)
+        self.channels_tab_controller.refresh_stack_reference_preview()
         self._refresh_autofocus_bounds()
 
     def _refresh_autofocus_bounds(self) -> None:
@@ -2223,6 +2358,36 @@ class Controller:
         # Update the Framerate in the Acquire Bar to provide an estimate of
         # the duration of time remaining.
         self.acquire_bar_controller.framerate = frame_rate
+
+    def _update_idle_stage_position(self, snapshot: dict[str, Any]) -> None:
+        """Apply recent readbacks only to the currently idle microscope's GUI.
+
+        Parameters
+        ----------
+        snapshot : dict
+            Identity-tagged hardware telemetry from the model's single-slot queue.
+        """
+        # Supported CPython platforms use a system-wide monotonic clock. Model
+        # and GUI timestamps share that reference; they are never wall-clock time
+        # and must not be persisted or compared across machines/reboots.
+        if (
+            self.acquire_bar_controller.is_acquiring
+            or self.is_autofocusing
+            or getattr(self, "_stage_position_moves_pending", 0)
+            or not self.configuration_controller.microscope_config["stage"].get(
+                "position_polling", True
+            )
+            or snapshot["microscope_name"]
+            != self.configuration_controller.microscope_name
+            or snapshot["sample_started"]
+            <= getattr(self, "_stage_position_valid_after", 0.0)
+            or time.monotonic() - snapshot["sample_started"] > 5.0
+        ):
+            return
+        self.stage_controller.update_position_telemetry(snapshot)
+        channels = getattr(self, "channels_tab_controller", None)
+        if channels is not None:
+            channels.refresh_stack_reference_preview()
 
     def update_event(self) -> None:
         """Update the View/Controller based on events from the Model.
@@ -2275,6 +2440,7 @@ class Controller:
                 break
 
             elif event == "update_stage":
+                self._stage_position_valid_after = time.monotonic()
                 for _ in range(10):
                     try:
                         self.update_stage_controller_silent(value)
@@ -2301,6 +2467,46 @@ class Controller:
                     self.event_listeners[event](value)
                 except Exception:
                     print(f"*** unhandled event: {event}, {value}")
+
+        self._update_stack_progress()
+        if feedback := getattr(self, "slab_image_feedback", None):
+            try:
+                feedback.pump()
+            except Exception:
+                logger.exception("Ignoring failed optional slab image update")
+
+        # Control events take precedence over optional telemetry. In particular,
+        # a Stop Stages readback invalidates older queued monitor snapshots.
+        latest_stage = None
+        stage_queue = getattr(self, "stage_position_queue", None)
+        if stage_queue is not None:
+            while self._event_pump_running:
+                try:
+                    latest_stage = stage_queue.get_nowait()
+                except queue.Empty:
+                    break
+        if latest_stage is not None:
+            try:
+                self._update_idle_stage_position(latest_stage)
+            except Exception:
+                logger.exception("Ignoring failed optional stage telemetry update")
+
+    def _update_stack_progress(self) -> None:
+        """Consume only the latest optional snapshot on the existing Tk event pump."""
+        output = getattr(self, "stack_progress_queue", None)
+        if output is None:
+            return
+        latest = None
+        while self._event_pump_running:
+            try:
+                latest = output.get_nowait()
+            except queue.Empty:
+                break
+        if latest is not None:
+            try:
+                self.channels_tab_controller.update_stack_progress(latest)
+            except Exception:
+                logger.exception("Ignoring failed optional stack progress update")
 
     def add_acquisition_mode(
         self, name: str, acquisition_obj: Callable[[str], Any]
