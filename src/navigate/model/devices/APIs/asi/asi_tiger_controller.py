@@ -164,6 +164,9 @@ class TigerController(ASIScanMixin):
         #: float: Time before control loop starts in order to sync galvos
         self.start_delay = 0.0
 
+        #: laser switcher flag
+        self.laser_switcher_flag = False
+
     @staticmethod
     def scan_ports() -> list[str]:
         """Scans for available COM ports
@@ -1382,14 +1385,31 @@ class TigerController(ASIScanMixin):
             self.send_command(f"{command}\r")
             self.read_response()
 
-    def setup_laser(self, axis: str) -> None:
+        self.laser_switcher_flag = False
+
+    def setup_laser(self, axis: str, reverse: bool = False) -> None:
         """Sets up a laser to be triggered by the control loop"""
         axis = int(axis) + 32
 
         self.send_command(f"6 m e = {axis}\r")
         self.read_response()
-        self.send_command("6 cca y = 2 z = 6")
+        if not self.laser_switcher_flag:
+            self.send_command("6 cca y = 2 z = 6")
+        else:
+            self.send_command(f"6 cca y = 2 z = {77 if reverse else 13}")
         self.read_response()
+
+    def setup_laser_switcher(self) -> None:
+        """Sets up the laser switcher to be triggered by the control loop"""
+        commands = [
+            "6 m e = 13",
+            "6 cca y = 1",
+            "6 ccb x = 77 y = 133 z = 0 f = 0",
+        ]
+        for command in commands:
+            self.send_command(f"{command}\r")
+            self.read_response()
+        self.laser_switcher_flag = True
 
     def wait_for_loop(self) -> None:
         """Waits for one z-stack to be imaged before returning"""

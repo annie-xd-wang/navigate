@@ -289,7 +289,7 @@ class ASIDaq(DAQBase, SerialDevice):
                 self.analog_outputs,
                 1,
             )
-        else:
+        else:  # live
             self.daq.setup_control_loop(
                 delays,
                 self.camera_delay,
@@ -299,8 +299,13 @@ class ASIDaq(DAQBase, SerialDevice):
                 self.analog_outputs,
             )
 
+            # add additional laser switcher setup if two channels are used
+            channel_num = len(self.exposure_times.keys())
+            if channel_num == 2:
+                self.daq.setup_laser_switcher()
+
         # set waveform parameters for the current channel
-        for axis, channels in self.waveform_params.items():
+        for axis, channels in self.daq.waveform_params.items():
             params = channels.get(channel_key)
             if params is not None:
                 self.daq.single_axis_waveform(axis, *params[1:])

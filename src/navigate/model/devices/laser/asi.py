@@ -201,16 +201,18 @@ class ASILaser(LaserBase, SerialDevice):
             raise Exception("ASI stage connection failed.")
         return tiger_controller
 
-    def set_power(self, laser_intensity: float) -> None:
+    def set_power(self, laser_intensity: float, flag: bool = False) -> None:
         """Sets the analog laser power.
 
         Parameters
         ----------
         laser_intensity : float
             The laser intensity.
+        flag : bool
+            Flag to indicate if the power should be set to reversed input, default is False.
         """
         if self.modulation_type in ("digital", "mixed"):
-            self.laser.setup_laser(self.digital_axis)
+            self.laser.setup_laser(self.digital_axis, flag)
 
         if self.modulation_type in ("analog", "mixed"):
             self.output_voltage = (

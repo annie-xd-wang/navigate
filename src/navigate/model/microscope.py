@@ -1088,7 +1088,16 @@ class Microscope:
         self.current_laser_index = channel["laser_index"]
         for k in self.laser:
             self.laser[k].turn_off()
-        self.apply_laser_power(channel_key, channel)
+
+        # check if two channels are used
+        if len(self.available_channels)) == 2:
+            flag = True
+            for channel_id in self.available_channels:
+                temp_key = f"channel_{channel_id}"
+                self.apply_laser_power(temp_key, self.channels[temp_key], flag)
+                flag = False
+        else:
+            self.apply_laser_power(channel_key, channel)
         logger.info(
             f"{self.laser_wavelength[self.current_laser_index]} "
             f"nm laser power set to {channel['laser_power']}"
@@ -1178,7 +1187,7 @@ class Microscope:
             "event": "requested",
         }
 
-    def apply_laser_power(self, channel_key: str, channel: dict) -> None:
+    def apply_laser_power(self, channel_key: str, channel: dict, flag: bool = False) -> None:
         """Apply channel power and publish a record only after successful I/O."""
         laser = self.laser[str(self.laser_wavelength[channel["laser_index"]])]
         transaction = (
@@ -1198,7 +1207,7 @@ class Microscope:
                 if serial_update:
                     reopen_shutter = self.shutter.state
                     blank_laser_illumination(self.shutter, self.laser.values())
-                laser.set_power(channel["laser_power"])
+                laser.set_power(channel["laser_power"], flag)
             except Exception as error:
                 record.update(event="failed", verification="failed", error=str(error))
                 self.laser_metadata.record(channel_key, record)

@@ -3257,8 +3257,11 @@ class ASIModel(Model):
             Terminates when live acquisition is stopped.
         """
         self.stop_acquisition = False
-        self.run_acquisition()
+        if len(self.active_microscope.available_channels)) == 2:
+            self.run_acquisition()
+            return
         while not self.stop_acquisition and not self.stop_send_signal:
+            self.run_acquisition()
             if self.injected_flag.value:
                 self.reset_feature_list()
             elif hasattr(self, "signal_container"):
